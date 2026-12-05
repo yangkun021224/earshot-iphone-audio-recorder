@@ -1,0 +1,66 @@
+name: Build Earshot iPhone IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    env:
+      EARSHOT_TEAM_ID: ''
+      EARSHOT_BUNDLE_PREFIX: dev.earshot.ipa
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Build for iPhone
+        run: >-
+          xcodebuild -project Earshot.xcodeproj -scheme Earshot
+          -configuration Release -destination 'generic/platform=iOS'
+          -derivedDataPath "$RUNNER_TEMP/earshot-build"
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO SWIFT_VERSION=5.0 build
+      - name: Package IPA for signing
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/earshot-build/Build/Products/Release-iphoneos/Earshot.app"
+          broadcast="$app/PlugIns/EarshotBroadcast.appex"
+          widget="$app/PlugIns/EarshotWidgets.appex"
+
+          read_plist() {
+            /usr/libexec/PlistBuddy -c "Print :$2" "$1"
+          }
+
+          group="$(read_plist "$app/Info.plist" EarshotAppGroup)"
+          broadcast_id="$(read_plist "$broadcast/Info.plist" CFBundleIdentifier)"
+          test "$group" = "group.${EARSHOT_BUNDLE_PREFIX}.earshot"
+          test "$group" = "$(read_plist "$broadcast/Info.plist" EarshotAppGroup)"
+          test "$broadcast_id" = "$(read_plist "$app/Info.plist" EarshotBroadcastExtension)"
+          test -d "$widget"
+
+          stage="$(mktemp -d "$RUNNER_TEMP/earshot-ipa.XXXXXX")"
+          entitlements="$stage/app-group.plist"
+          /usr/libexec/PlistBuddy \
+            -c 'Add :com.apple.security.application-groups array' \
+            -c "Add :com.apple.security.application-groups:0 string $group" \
+            "$entitlements"
+
+          # Ad hoc signatures carry the requested App Group into the IPA for re-signing.
+          codesign --force --sign - --entitlements "$entitlements" "$broadcast"
+          codesign --force --sign - "$widget"
+          codesign --force --sign - --entitlements "$entitlements" "$app"
+          codesign --verify --deep --strict "$app"
+
+          mkdir "$stage/Payload"
+          ditto "$app" "$stage/Payload/Earshot.app"
+          cd "$stage"
+          zip -qry "$GITHUB_WORKSPACE/Earshot-unsigned.ipa" Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Earshot-unsigned
+          path: Earshot-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
